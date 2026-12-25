@@ -91,7 +91,7 @@ fun AppContent(vm: PhotoViewModel) {
         Screen.Places -> AlbumList(
             vm, "장소별 분류", "장소별",
             lib.byPlace.map { (name, items) -> AlbumEntry(name, items, Scope.Place(name)) },
-            listOf("장소 + 월" to lib.placeMonthPlan(), "장소만" to lib.placePlan()),
+            listOf("장소만" to lib.placePlan(), "장소 + 월" to lib.placeMonthPlan()),
             "위치 정보가 있는 사진이 없어요. 카메라 설정에서 위치 태그를 켜고, 이 앱에 사진 위치 권한을 허용했는지 확인해 주세요.",
         )
         is Screen.Album -> {
