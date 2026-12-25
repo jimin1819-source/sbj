@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>케이크 쌓기</title>
+<meta name="claude:search" content="한 손으로 하는 케이크 쌓기 게임. 좌우로 움직이는 케이크 층을 화면을 눌러 떨어뜨리고, 어긋난 부분은 잘려 나간다. 눈 내리는 겨울 마을에서 시작해 밤하늘까지 올라간다. Cake stacking arcade game, similar to Stack or tower builder.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jua&display=swap">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden;background:#17305c;color:#fff;font:18px/1.4 Jua,"Apple SD Gothic Neo","Noto Sans KR",sans-serif}
+#game{position:relative;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;cursor:pointer}
+canvas{display:block;width:100%;height:100%}
+#score{position:absolute;top:14px;left:0;right:0;text-align:center;font-size:64px;line-height:1;pointer-events:none;text-shadow:0 3px 0 #17305c}
+#best{position:absolute;top:20px;left:18px;pointer-events:none}
+#sound{position:absolute;top:10px;right:12px;min-width:44px;height:44px;padding:0 14px;border:0;border-radius:22px;background:#17305c;color:#fff;font:inherit;font-size:16px;cursor:pointer}
+button:focus-visible{outline:3px solid #ffd45e;outline-offset:2px}
+#panel{position:absolute;left:0;right:0;top:15%;padding:0 20px;text-align:center;text-shadow:0 2px 0 #17305c}
+#panel[hidden]{display:none}
+h1{margin:0;font-size:52px;line-height:1.05;font-weight:400}
+#panel p{margin:12px 0 20px;font-size:19px;white-space:pre-line}
+#go{min-height:56px;padding:0 34px;border:0;border-radius:28px;background:#e8354f;color:#fff;font:inherit;font-size:24px;box-shadow:0 5px 0 #a51c35;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="game">
+  <canvas id="c" aria-label="케이크 쌓기 게임 화면"></canvas>
+  <div id="score" aria-live="polite" hidden>0</div>
+  <div id="best">최고 0층</div>
+  <button id="sound" type="button" aria-pressed="true">소리 켬</button>
+  <div id="panel">
+    <h1 id="title">케이크 쌓기</h1>
+    <p id="text">화면을 누르면 케이크가 떨어져요.
+딱 맞추면 잘리지 않아요!</p>
+    <button id="go" type="button">시작하기</button>
+  </div>
+</div>
+<script>
+{
+const $ = id => document.getElementById(id);
+const canvas = $('c'), g = canvas.getContext('2d');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const LAYER = 34, START = 210, PERFECT = 6, GROUND = 96;
+// 크림 색, 빵 색, 빵 그늘 색
+const FLAVORS = [
+  ['#fff6ea', '#f7c667', '#e0a544'], ['#ffc2d1', '#f47c98', '#d95c7b'],
+  ['#fff6ea', '#8a4b36', '#6d3627'], ['#d8f0c0', '#8fc46a', '#70a64e'],
+  ['#fff6ea', '#d6455c', '#b02f46'], ['#e3d4ff', '#a88be0', '#8a6bc6'],
+];
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+
+let W, H, k;                 // 가상 화면 크기와 배율
+let mode = 'ready';          // ready, play, over
+let layers, mover, combo, scraps = [], sparks = [], cam = 0, shake = 0, note = null;
+let best = load('cake-best', 0), sound = load('cake-sound', true), overAt = 0, last = 0, clock = 0;
+const flakes = Array.from({ length: 46 }, () => ({ x: Math.random(), y: Math.random(), r: 1.5 + Math.random() * 2.5, v: 0.03 + Math.random() * 0.05 }));
+const stars = Array.from({ length: 70 }, () => ({ x: Math.random(), y: Math.random(), r: 0.6 + Math.random() * 1.4 }));
+
+const count = () => layers.length - 1;
+const speed = () => Math.min(430, 150 + count() * 7);
+
+function resize() {
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  k = Math.min(w / 380, h / 620) * dpr;
+  W = canvas.width / k; H = canvas.height / k;
+}
+
+function newMover() {
+  const top = layers.at(-1), side = layers.length % 2 ? -1 : 1;
+  mover = { w: top.w, x: side * 165, dir: -side, f: layers.length % FLAVORS.length };
+}
+
+function reset() {
+  layers = [{ x: 0, w: START, f: 0 }];
+  combo = 0; scraps = []; sparks = []; cam = 0; note = null;
+  newMover();
+}
+
+let audio;
+function beep(freq, time = 0.12, type = 'triangle', delay = 0) {
+  if (!sound) return;
+  try {
+    audio ??= new AudioContext();
+    if (audio.state === 'suspended') audio.resume();
+    const o = audio.createOscillator(), v = audio.createGain(), t = audio.currentTime + delay;
+    o.type = type; o.frequency.value = freq;
+    v.gain.setValueAtTime(0.16, t); v.gain.exponentialRampToValueAtTime(0.001, t + time);
+    o.connect(v).connect(audio.destination); o.start(t); o.stop(t + time);
+  } catch {}
+}
+
+function hud() {
+  $('score').hidden = mode === 'ready';
+  $('score').textContent = count();
+  $('best').textContent = `최고 ${best}층`;
+  $('sound').textContent = sound ? '소리 켬' : '소리 끔';
+  $('sound').setAttribute('aria-pressed', sound);
+  $('panel').hidden = mode === 'play';
+}
+
+function start() {
+  reset(); mode = 'play'; hud(); beep(520); beep(780, 0.15, 'triangle', 0.09);
+}
+
+function drop() {
+  const top = layers.at(-1), y = layers.length, diff = mover.x - top.x;
+  if (Math.abs(diff) <= PERFECT) {
+    combo++;
+    const grow = combo >= 3 ? 12 : 0;   // 세 번 연속부터 조금 넓어진다
+    layers.push({ x: top.x, w: Math.min(START, top.w + grow), f: mover.f });
+    note = { text: combo >= 3 ? `${combo}연속! 넓어졌어요` : combo === 2 ? '2연속 딱!' : '딱 맞았어요!', t: 1 };
+    for (let i = 0; i < 16; i++) sparks.push({ x: top.x + (Math.random() - 0.5) * top.w, y, vx: (Math.random() - 0.5) * 160, vy: 60 + Math.random() * 130, t: 1 });
+    beep(520 * 2 ** (Math.min(combo, 12) / 12), 0.2);
+    beep(780 * 2 ** (Math.min(combo, 12) / 12), 0.25, 'triangle', 0.06);
+  } else {
+    const l = Math.max(top.x - top.w / 2, mover.x - mover.w / 2), r = Math.min(top.x + top.w / 2, mover.x + mover.w / 2);
+    if (r - l < 4) return finish();
+    combo = 0;
+    const cut = mover.w - (r - l), right = diff > 0;
+    scraps.push({ x: right ? r + cut / 2 : l - cut / 2, w: cut, y, vx: right ? 60 : -60, vy: 0, a: 0, f: mover.f });
+    layers.push({ x: (l + r) / 2, w: r - l, f: mover.f });
+    beep(210, 0.1, 'square');
+  }
+  newMover(); hud();
+}
+
+function finish() {
+  scraps.push({ x: mover.x, w: mover.w, y: layers.length, vx: mover.dir * 40, vy: 0, a: 0, f: mover.f });
+  mode = 'over'; overAt = clock; shake = calm ? 0 : 1; mover = null;
+  const n = count(), record = n > best;
+  if (record) { best = n; save('cake-best', best); }
+  $('title').textContent = `${n}층 케이크!`;
+  $('text').textContent = record ? '최고 기록이에요!' : `최고 기록까지 ${best - n + 1}층 남았어요`;
+  $('go').textContent = '다시 하기';
+  [392, 330, 262].forEach((f, i) => beep(f, 0.22, 'triangle', i * 0.14));
+  hud();
+}
+
+// 게임이 끝난 직후 연타로 바로 다시 시작되지 않게 잠깐 막는다
+function press() {
+  if (mode === 'play') drop();
+  else if (mode === 'ready' || clock - overAt > 0.6) start();
+}
+$('game').addEventListener('pointerdown', e => { if (!e.target.closest('button') && mode === 'play') { e.preventDefault(); press(); } });
+$('go').addEventListener('click', press);
+$('sound').addEventListener('click', () => { sound = !sound; save('cake-sound', sound); hud(); beep(660); });
+addEventListener('keydown', e => {
+  if ((e.code === 'Space' || e.code === 'Enter') && !e.repeat && !e.target.closest?.('button')) { e.preventDefault(); press(); }
+});
+
+function update(dt) {
+  clock += dt;
+  if (mode === 'play') {
+    mover.x += mover.dir * speed() * dt;
+    if (Math.abs(mover.x) > 165) { mover.x = 165 * Math.sign(mover.x); mover.dir = -Math.sign(mover.x); }
+  }
+  const target = Math.max(0, layers.length * LAYER + GROUND - H * 0.46);
+  cam += (target - cam) * Math.min(1, dt * 6);
+  for (const s of scraps) { s.vy += 24 * dt; s.y -= s.vy * dt; s.x += s.vx * dt; s.a += s.vx * 0.03 * dt; }
+  scraps = scraps.filter(s => s.y * LAYER > cam - 200);
+  for (const s of sparks) { s.t -= dt * 1.4; s.vy -= 260 * dt; s.x += s.vx * dt; s.y += s.vy * dt / LAYER; }
+  sparks = sparks.filter(s => s.t > 0);
+  if (note && (note.t -= dt * 0.9) <= 0) note = null;
+  shake = Math.max(0, shake - dt * 3);
+  if (!calm) for (const f of flakes) { f.y += f.v * dt; if (f.y > 1) { f.y = 0; f.x = Math.random(); } }
+}
+
+const mix = (a, b, t) => `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * t))})`;
+function hill(y, amp, len, off, color) {
+  g.fillStyle = color; g.beginPath(); g.moveTo(-W, H + 400);
+  for (let x = -W / 2 - 20; x <= W / 2 + 20; x += 12) g.lineTo(x, y - amp * Math.sin(x / len + off));
+  g.lineTo(W, H + 400); g.fill();
+}
+function tree(x, y, s) {
+  g.fillStyle = '#5a3a34'; g.fillRect(x - 4 * s, y - 12 * s, 8 * s, 14 * s);
+  for (let i = 0; i < 3; i++) {
+    const w = (30 - i * 7) * s, b = y - (10 + i * 19) * s, t = b - 32 * s;
+    g.fillStyle = '#1f6b5e'; g.beginPath(); g.moveTo(x - w, b); g.quadraticCurveTo(x, b + 7 * s, x + w, b); g.lineTo(x, t); g.fill();
+    g.fillStyle = '#eef7ff'; g.beginPath(); g.moveTo(x - w * 0.42, t + 14 * s); g.quadraticCurveTo(x, t + 21 * s, x + w * 0.42, t + 14 * s); g.lineTo(x, t); g.fill();
+  }
+}
+function house(x, y, s, wall) {
+  g.fillStyle = wall; g.fillRect(x - 30 * s, y - 38 * s, 60 * s, 40 * s);
+  g.fillStyle = 'rgba(20,30,80,.22)'; g.fillRect(x + 10 * s, y - 38 * s, 20 * s, 40 * s);
+  g.fillStyle = '#7d3a4e'; g.fillRect(x + 12 * s, y - 72 * s, 10 * s, 24 * s);
+  g.fillStyle = '#eef7ff'; g.beginPath(); g.moveTo(x - 39 * s, y - 35 * s); g.quadraticCurveTo(x - 12 * s, y - 58 * s, x, y - 72 * s); g.quadraticCurveTo(x + 12 * s, y - 58 * s, x + 39 * s, y - 35 * s); g.fill();
+  g.fillStyle = '#ffd45e'; for (const d of [-20, 4]) g.fillRect(x + d * s, y - 27 * s, 13 * s, 14 * s);
+}
+function snowman(x, y) {
+  const worry = mode === 'over';
+  g.fillStyle = 'rgba(40,70,130,.25)'; g.beginPath(); g.ellipse(x, y + 2, 28, 6, 0, 0, 7); g.fill();
+  const ball = (cy, r) => {
+    g.fillStyle = '#c9dcf2'; g.beginPath(); g.arc(x, cy, r, 0, 7); g.fill();
+    g.fillStyle = '#fff'; g.beginPath(); g.arc(x - r * 0.12, cy - r * 0.1, r * 0.88, 0, 7); g.fill();
+  };
+  ball(y - 20, 23); ball(y - 55, 17);
+  g.fillStyle = '#e8354f'; g.beginPath(); g.roundRect(x - 16, y - 43, 32, 8, 4); g.fill(); g.fillRect(x + 5, y - 40, 8, 20);
+  g.fillStyle = '#22304f'; for (const d of [-7, 5]) { g.beginPath(); g.arc(x + d, y - 59, worry ? 3 : 2.3, 0, 7); g.fill(); }
+  g.fillStyle = '#ff9340'; g.beginPath(); g.moveTo(x - 1, y - 56); g.lineTo(x + 13, y - 53); g.lineTo(x - 1, y - 51); g.fill();
+  g.strokeStyle = '#22304f'; g.lineWidth = 1.8; g.beginPath(); worry ? g.arc(x - 1, y - 44.5, 3, Math.PI, 0) : g.arc(x - 1, y - 49, 4.5, 0.3, 2.8); g.stroke();
+  g.fillStyle = '#fff'; g.beginPath(); g.roundRect(x - 13, y - 82, 26, 13, 4); g.fill();
+  g.beginPath(); for (const d of [-9, 0, 9]) g.arc(x + d, y - 86, 8, 0, 7); g.fill();
+}
+function cake(x, y, w, f) {        // y는 층의 아랫변
+  const [cream, body, shade] = FLAVORS[f], t = y - LAYER, r = Math.min(7, w / 2);
+  g.save(); g.beginPath(); g.roundRect(x - w / 2, t, w, LAYER, r); g.clip();
+  g.fillStyle = body; g.fillRect(x - w / 2, t, w, LAYER);
+  g.fillStyle = shade; g.fillRect(x + w / 2 - Math.min(14, w * 0.2), t, 20, LAYER); g.fillRect(x - w / 2, y - 5, w, 5);
+  g.fillStyle = cream; g.fillRect(x - w / 2, t, w, 11);
+  const n = Math.max(1, Math.round(w / 21)), s = w / n;
+  for (let i = 0; i < n; i++) { g.beginPath(); g.ellipse(x - w / 2 + s * (i + 0.5), t + 10, s / 2, 4 + (i * 7 + f) % 3 * 3, 0, 0, 7); g.fill(); }
+  g.fillStyle = 'rgba(255,255,255,.55)'; g.fillRect(x - w / 2 + 6, t + 3, Math.max(0, w - 26), 2.5);
+  g.restore();
+}
+function berry(x, y) {
+  g.fillStyle = '#e8354f'; g.beginPath(); g.moveTo(x, y + 1); g.bezierCurveTo(x - 20, y - 12, x - 12, y - 25, x, y - 21); g.bezierCurveTo(x + 12, y - 25, x + 20, y - 12, x, y + 1); g.fill();
+  g.fillStyle = '#ffd9a0'; for (const [a, b] of [[-6, -14], [4, -16], [0, -8]]) g.fillRect(x + a, y + b, 2, 3);
+  g.fillStyle = '#5fae57'; g.beginPath(); g.ellipse(x - 5, y - 22, 7, 3, 0.4, 0, 7); g.ellipse(x + 5, y - 22, 7, 3, -0.4, 0, 7); g.fill();
+}
+
+function draw() {
+  const night = Math.min(1, cam / 1100);
+  g.setTransform(k, 0, 0, k, 0, 0);
+  const sky = g.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, mix([49, 92, 160], [10, 16, 48], night)); sky.addColorStop(1, mix([247, 176, 178], [44, 52, 112], night));
+  g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#fff'; g.globalAlpha = 0.25 + night * 0.75;
+  for (const s of stars) { g.beginPath(); g.arc(s.x * W, s.y * H * (0.5 + night / 2), s.r, 0, 7); g.fill(); }
+  g.globalAlpha = 1;
+  g.fillStyle = '#fff3cf'; g.beginPath(); g.arc(W * 0.84, H * 0.47 + cam * 0.04, 26, 0, 7); g.fill();
+
+  g.translate(W / 2 + Math.sin(clock * 70) * shake * 6, 0);
+  const base = H - GROUND + cam;
+  hill(H - 190 + cam * 0.35, 26, 90, 1, mix([139, 160, 214], [44, 56, 118], night));
+  hill(H - 145 + cam * 0.6, 18, 70, 3, mix([190, 208, 240], [70, 86, 150], night));
+  if (cam < H) {
+    for (const [x, s] of [[-172, 0.9], [-300, 1.1], [250, 1.1], [-420, 1], [390, 1]]) tree(x, base - 6, s);
+    house(182, base - 8, 1, '#e58a6f'); house(-235, base - 4, 0.9, '#6fa3c9'); house(330, base - 4, 1, '#d9a34a');
+    hill(base + 2, 5, 60, 0, '#f3f8ff');
+    snowman(-146, base + 34);
+    g.fillStyle = 'rgba(40,70,130,.22)'; g.beginPath(); g.ellipse(0, base + 20, 132, 10, 0, 0, 7); g.fill();
+    g.fillStyle = '#b9c9de'; g.fillRect(-14, base + 6, 28, 12);
+    g.fillStyle = '#fff'; g.beginPath(); g.roundRect(-126, base, 252, 9, 5); g.fill();
+    g.fillStyle = '#cfdcec'; g.fillRect(-116, base + 6, 232, 3);
+  }
+  layers.forEach((l, i) => { const y = base - i * LAYER; if (y > -10 && y < H + LAYER) cake(l.x, y, l.w, l.f); });
+  const top = layers.at(-1);
+  if (mode !== 'play') berry(top.x, base - layers.length * LAYER + 2);
+  if (mode === 'play') cake(mover.x, base - layers.length * LAYER - 5, mover.w, mover.f);
+  for (const s of scraps) { g.save(); g.translate(s.x, base - s.y * LAYER - LAYER / 2); g.rotate(s.a); cake(0, LAYER / 2, s.w, s.f); g.restore(); }
+  for (const s of sparks) { g.globalAlpha = s.t; g.fillStyle = '#ffd45e'; g.beginPath(); g.arc(s.x, base - s.y * LAYER, 3.5, 0, 7); g.fill(); }
+  g.globalAlpha = 1;
+  if (note) {
+    g.globalAlpha = Math.min(1, note.t * 2); g.font = '26px Jua, sans-serif'; g.textAlign = 'center';
+    const y = Math.max(120, base - layers.length * LAYER - 62 - (1 - note.t) * 22);
+    g.lineWidth = 6; g.lineJoin = 'round'; g.strokeStyle = '#17305c'; g.strokeText(note.text, 0, y); g.fillStyle = '#ffd45e'; g.fillText(note.text, 0, y);
+    g.globalAlpha = 1;
+  }
+  g.setTransform(k, 0, 0, k, 0, 0); g.fillStyle = '#fff';
+  for (const f of flakes) { g.beginPath(); g.arc(f.x * W + Math.sin(f.y * 9 + f.r) * 8, f.y * H, f.r, 0, 7); g.fill(); }
+}
+
+function frame(now) {
+  const dt = Math.min(0.04, (now - last) / 1000 || 0);
+  last = now; update(dt); draw(); requestAnimationFrame(frame);
+}
+function boot(data) {
+  resize(); reset();
+  if (data?.layers?.length && data.mode === 'play') { layers = data.layers; combo = data.combo; newMover(); mode = 'play'; }
+  hud();
+  const watch = new ResizeObserver(resize); watch.observe(canvas);
+  requestAnimationFrame(frame);
+}
+const hot = window.claude?.hot;
+hot?.snapshot?.(() => ({ mode, layers, combo, mover }));
+hot?.ready ? hot.ready(boot) : boot(hot?.data ?? {});
+}
+</script>
+</body>
+</html>
