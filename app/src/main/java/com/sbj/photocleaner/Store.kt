@@ -6,17 +6,20 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
 /** 분석 결과와 정리 기록을 폰 안에만 저장한다. 다음 실행 때 새 사진만 분석하면 된다. */
-class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 1) {
+class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE analysis(id INTEGER PRIMARY KEY, modified INTEGER, size INTEGER, hash INTEGER, " +
-                "sharp REAL, loc INTEGER, lat REAL, lon REAL, sha TEXT, done INTEGER)",
+                "sharp REAL, loc INTEGER, lat REAL, lon REAL, sha TEXT, done INTEGER, exif INTEGER)",
         )
         db.execSQL("CREATE TABLE decision(id INTEGER PRIMARY KEY, modified INTEGER, size INTEGER, trash INTEGER)")
         db.execSQL("CREATE TABLE place(cell TEXT PRIMARY KEY, name TEXT)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL("ALTER TABLE analysis ADD COLUMN exif INTEGER")
+        db.execSQL("UPDATE analysis SET done = 0") // 촬영 시각을 다시 읽는다
+    }
 
     // 갤러리 DB가 새로 만들어지면 같은 번호가 다른 사진을 가리킬 수 있어 크기와 수정 시각도 확인한다
     private fun MediaItem?.matches(modified: Long, size: Long) =
@@ -25,7 +28,7 @@ class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 1) 
     fun loadAnalysis(items: Map<Long, MediaItem>): Map<Long, Analysis> {
         val out = HashMap<Long, Analysis>()
         readableDatabase.rawQuery(
-            "SELECT id, modified, size, hash, sharp, loc, lat, lon, sha, done FROM analysis", null,
+            "SELECT id, modified, size, hash, sharp, loc, lat, lon, sha, done, exif FROM analysis", null,
         ).use { c ->
             while (c.moveToNext()) {
                 if (!items[c.getLong(0)].matches(c.getLong(1), c.getLong(2))) continue
@@ -37,6 +40,7 @@ class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 1) 
                     lon = if (c.isNull(7)) null else c.getDouble(7),
                     sha = c.getString(8),
                     imageDone = c.getInt(9) == 1,
+                    exifTime = if (c.isNull(10)) null else c.getLong(10),
                 )
             }
         }
@@ -54,6 +58,7 @@ class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 1) 
             put("lat", a.lat)
             put("lon", a.lon)
             put("sha", a.sha)
+            put("exif", a.exifTime)
             put("done", if (a.imageDone) 1 else 0)
         })
     }

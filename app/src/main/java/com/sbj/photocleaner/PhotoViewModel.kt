@@ -209,9 +209,11 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun publish(items: List<MediaItem>, results: Map<Long, Analysis>, progress: Pair<Int, Int>?) =
+    private suspend fun publish(found: List<MediaItem>, results: Map<Long, Analysis>, progress: Pair<Int, Int>?) =
         withContext(Dispatchers.Default) {
             val analysis = HashMap(results)
+            val items = found.map { item -> analysis[item.id]?.exifTime?.let { item.copy(takenAt = it) } ?: item }
+                .sortedByDescending { it.takenAt }
             val exact = exactGroups(items, analysis)
             val similar = similarGroups(items, analysis, exact)
             ensureActive()

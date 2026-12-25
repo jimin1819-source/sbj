@@ -26,6 +26,8 @@ data class MediaItem(
     val height: Int,
     val isVideo: Boolean,
     val isFavorite: Boolean,
+    /** 갤러리가 촬영 시각을 모르면 false. 이때 takenAt은 파일 이름이나 수정 시각에서 추정한 값이다. */
+    val hasTakenAt: Boolean = true,
 ) {
     val isScreenshot: Boolean
         get() = !isVideo && listOf(path, name).any {
@@ -42,6 +44,8 @@ data class Analysis(
     val lon: Double? = null,
     val sha: String? = null,
     val imageDone: Boolean = false,
+    /** 갤러리가 촬영 시각을 모를 때 사진 정보(EXIF)에서 직접 읽은 값 */
+    val exifTime: Long? = null,
 ) {
     /** 약 2km 격자. 같은 칸은 주소를 한 번만 조회한다. */
     val cell: String?
@@ -79,14 +83,17 @@ class MediaRepository(private val context: Context) {
                 // SD 카드 파일이 내장 메모리로 옮겨지지 않도록 실제 볼륨의 주소를 쓴다
                 val volume = c.getString(9) ?: MediaStore.VOLUME_EXTERNAL_PRIMARY
                 val modified = c.getLong(5)
+                val name = c.getString(1).orEmpty()
+                val taken = c.getLong(4).takeIf { it > 0 }
                 out += MediaItem(
                     id = id,
                     uri = if (isVideo) MediaStore.Video.Media.getContentUri(volume, id)
                     else MediaStore.Images.Media.getContentUri(volume, id),
-                    name = c.getString(1).orEmpty(),
+                    name = name,
                     path = c.getString(2).orEmpty(),
                     size = c.getLong(3),
-                    takenAt = c.getLong(4).takeIf { it > 0 } ?: (modified * 1000),
+                    takenAt = taken ?: PhotoDates.fromName(name) ?: (modified * 1000),
+                    hasTakenAt = taken != null,
                     modified = modified,
                     width = c.getInt(6),
                     height = c.getInt(7),
@@ -107,6 +114,7 @@ class MediaRepository(private val context: Context) {
                     hash = ImageMath.dHash(gray, w, h),
                     sharpness = ImageMath.sharpness(gray, w, h),
                     imageDone = true,
+                    exifTime = if (item.hasTakenAt) null else exifTime(item),
                 )
             } catch (e: Exception) {
                 result.copy(imageDone = true) // 깨진 파일은 매번 다시 시도하지 않는다
@@ -121,6 +129,14 @@ class MediaRepository(private val context: Context) {
             result = result.copy(locationChecked = true, lat = latLon?.get(0), lon = latLon?.get(1))
         }
         return result
+    }
+
+    private fun exifTime(item: MediaItem): Long? = try {
+        resolver.openInputStream(item.uri)?.use {
+            PhotoDates.fromExif(ExifInterface(it).getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+        }
+    } catch (e: Exception) {
+        null
     }
 
     private fun grayOf(source: Bitmap): Triple<IntArray, Int, Int> {
