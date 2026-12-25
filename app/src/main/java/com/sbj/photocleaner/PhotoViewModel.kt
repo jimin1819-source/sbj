@@ -40,6 +40,8 @@ sealed interface Screen {
     data object Videos : Screen
     data object Months : Screen
     data object Places : Screen
+    data object Trips : Screen
+    data class Trip(val album: String?, val first: Long) : Screen
     data class Album(val scope: Scope) : Screen
     data object Trash : Screen
 }
@@ -75,7 +77,7 @@ data class Library(
     val screenshots by lazy { items.filter { it.isScreenshot } }
     val videos by lazy { items.filter { it.isVideo }.sortedByDescending { it.size } }
 
-    private fun placeOf(item: MediaItem): String? =
+    fun placeOf(item: MediaItem): String? =
         analysis[item.id]?.cell?.let { places[it] ?: UNKNOWN_PLACE }
 
     fun blurry(threshold: Double): List<MediaItem> = items
@@ -117,13 +119,31 @@ data class Library(
         },
     )
 
+    private val placeNames by lazy { (byPlace.keys + oldPlaces + UNKNOWN_PLACE).mapTo(HashSet(), Folders::clean) }
+
+    val trips: List<Trips.Trip> by lazy {
+        Trips.find(
+            items.filter { it.dateKnown && !it.isScreenshot }.map { item ->
+                val sorted = Folders.isAuto(item.path, placeNames)
+                Trips.Photo(
+                    id = item.id,
+                    day = Instant.ofEpochMilli(item.takenAt).atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay(),
+                    // 지역 이름을 아직 못 찾았으면 옮겨진 폴더 이름으로 대신한다
+                    place = placeOf(item)?.takeIf { it != UNKNOWN_PLACE } ?: if (sorted) Folders.placeIn(item.path) else null,
+                    album = item.path.takeIf(Folders::isUserAlbum),
+                    sorted = sorted,
+                    received = Folders.isKakao(item.path),
+                )
+            },
+        )
+    }
+
     /** 마지막 정리를 되돌릴 계획. 그 뒤에 다른 곳으로 옮긴 사진은 건드리지 않는다. */
     val undoPlan: Map<String, List<MediaItem>> by lazy {
         items.filter { moves[it.id]?.second == it.path }.groupBy { moves.getValue(it.id).first }
     }
 
     private fun plan(groups: Map<String, List<MediaItem>>): Map<String, List<MediaItem>> {
-        val placeNames = (byPlace.keys + oldPlaces + UNKNOWN_PLACE).mapTo(HashSet(), Folders::clean)
         return groups.mapValues { (path, list) ->
             list.filter { !it.isScreenshot && Folders.canAutoMove(it.path, path, placeNames) }
         }.filterValues { it.isNotEmpty() }
@@ -149,6 +169,24 @@ object Folders {
     /** 앨범으로 나누지 않은 사진이 쌓이는 기본 폴더 */
     fun isGeneral(path: String): Boolean = path in setOf("DCIM/Camera/", "DCIM/", "Pictures/")
 
+    // 다른 앱이 저절로 만드는 앨범
+    private val appAlbums = setOf(
+        "camera", "screenshots", "kakaotalk", "kakaostory", "snow", "naver", "naver mybox", "instagram", "facebook",
+        "band", "daumcafe", "cymera2", "chatgpt", "samsung notes", "screen recordings", "videocaptures", "whatsapp", "line", "wechat", "weixin",
+    )
+
+    fun isKakao(path: String): Boolean = path.startsWith("Pictures/KakaoTalk/")
+
+    /** 갤러리에서 직접 만든 앨범. 갤러리는 DCIM이나 Pictures 바로 아래에 폴더를 만든다. */
+    fun isUserAlbum(path: String): Boolean {
+        val parts = path.trimEnd('/').split("/")
+        return parts.size == 2 && parts[0] in setOf("DCIM", "Pictures") && !path.startsWith("$ROOT/") && parts[1].lowercase() !in appAlbums
+    }
+
+    /** 자동으로 만든 폴더 이름에 든 지역. 월별 폴더면 null */
+    fun placeIn(path: String): String? =
+        shortName(path).split("/")[0].takeIf { !month.matches(it) && it != clean(Library.UNKNOWN_PLACE) }
+
     fun shortName(path: String): String = path.removePrefix("$ROOT/").trimEnd('/')
 
     private val month = Regex("""\d{4}-\d{2}""")
@@ -159,7 +197,11 @@ object Folders {
      */
     fun canAutoMove(path: String, target: String, placeNames: Set<String>): Boolean {
         if (path == target) return false
-        if (!path.startsWith("$ROOT/")) return isGeneral(path)
+        return isGeneral(path) || isAuto(path, placeNames)
+    }
+
+    fun isAuto(path: String, placeNames: Set<String>): Boolean {
+        if (!path.startsWith("$ROOT/")) return false
         val parts = shortName(path).split("/")
         val folder = parts[0]
         // 폴더 안의 폴더는 "경기도/경기도 2026-05"처럼 자동으로 만든 모양일 때만 자동 폴더로 본다
@@ -193,7 +235,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
     fun open(screen: Screen) {
         screens += screen
         if (screen == Screen.Trash) loadTrash()
-        if (screen == Screen.Places) resolvePlaces()
+        if (screen == Screen.Places || screen == Screen.Trips) resolvePlaces()
     }
 
     fun back() {
@@ -269,7 +311,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun publish(found: List<MediaItem>, results: Map<Long, Analysis>, progress: Pair<Int, Int>?) =
         withContext(Dispatchers.Default) {
             val analysis = HashMap(results)
-            val items = found.map { item -> analysis[item.id]?.exifTime?.let { item.copy(takenAt = it) } ?: item }
+            val items = found.map { item -> analysis[item.id]?.exifTime?.let { item.copy(takenAt = it, dateKnown = true) } ?: item }
                 .sortedByDescending { it.takenAt }
             val exact = exactGroups(items, analysis)
             val similar = similarGroups(items, analysis, exact)

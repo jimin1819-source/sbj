@@ -94,6 +94,8 @@ fun AppContent(vm: PhotoViewModel) {
             listOf("장소만" to lib.placePlan(), "장소 + 월" to lib.placeMonthPlan(), "남은 사진" to lib.leftoverPlan()),
             "위치 정보가 있는 사진이 없어요. 카메라 설정에서 위치 태그를 켜고, 이 앱에 사진 위치 권한을 허용했는지 확인해 주세요.",
         )
+        Screen.Trips -> TripList(vm, lib)
+        is Screen.Trip -> TripScreen(vm, lib, screen)
         is Screen.Album -> {
             val name = when (val s = screen.scope) {
                 Scope.All -> "모든 사진"
@@ -212,6 +214,9 @@ fun HomeScreen(vm: PhotoViewModel, lib: Library) {
             item { HomeCard("날짜별", "${lib.months.size}개월") { vm.open(Screen.Months) } }
             item {
                 HomeCard("장소별", "위치 정보가 있는 사진 ${lib.byPlace.values.sumOf { it.size }}개") { vm.open(Screen.Places) }
+            }
+            item {
+                HomeCard("여행 사진 찾기", "여행 앨범에서 빠진 사진을 모아 되돌려요") { vm.open(Screen.Trips) }
             }
             item { Section("되돌리기") }
             val undoCount = lib.undoPlan.values.sumOf { it.size }
@@ -620,6 +625,105 @@ private fun AlbumList(
             }
         },
     )
+}
+
+// ---- 여행 ----
+
+private val tripDay = java.time.format.DateTimeFormatter.ofPattern("yyyy.M.d")
+private fun Trips.Trip.period() = listOf(first, last).distinct()
+    .joinToString(" ~ ") { java.time.LocalDate.ofEpochDay(it).format(tripDay) }
+
+private fun Trips.Trip.title() = album?.trimEnd('/')?.substringAfterLast('/')
+    ?: "${place ?: "여행"} ${YearMonth.from(java.time.LocalDate.ofEpochDay(first))}"
+
+@Composable
+private fun TripList(vm: PhotoViewModel, lib: Library) {
+    val byId = remember(lib.items) { lib.items.associateBy { it.id } }
+    Page(vm, "여행 사진 찾기") { modifier ->
+        if (lib.trips.isEmpty()) {
+            Empty(
+                if (lib.progress != null || !lib.loaded) "사진을 분석하고 있어요…"
+                else "빠진 여행 사진을 찾지 못했어요. 자동 정리한 폴더에 여행 기간의 사진이 없어요.",
+                modifier,
+            )
+            return@Page
+        }
+        LazyColumn(modifier) {
+            item {
+                Box(Modifier.padding(horizontal = 16.dp)) {
+                    Hint("여행 기간에 찍었는데 지역별·월별 폴더로 옮겨진 사진이에요. 눌러서 확인한 뒤 앨범으로 되돌리세요.")
+                }
+            }
+            items(lib.trips, key = { "${it.album}/${it.first}" }) { trip ->
+                Row(
+                    Modifier.fillMaxWidth().clickable { vm.open(Screen.Trip(trip.album, trip.first)) }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    Arrangement.spacedBy(14.dp), Alignment.CenterVertically,
+                ) {
+                    byId[trip.suggested.firstOrNull() ?: trip.received.first()]?.let { Thumb(it, Modifier.size(64.dp).clip(RoundedCornerShape(10.dp))) }
+                    Column {
+                        Text(trip.title(), style = MaterialTheme.typography.titleMedium)
+                        val found = if (trip.album != null) "빠진 사진 ${trip.suggested.size}개" else "앨범 없는 여행 · ${trip.suggested.size}개"
+                        val kakao = if (trip.received.isEmpty()) "" else " · 카톡 사진 ${trip.received.size}개"
+                        Hint("${trip.period()}\n$found$kakao")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TripScreen(vm: PhotoViewModel, lib: Library, screen: Screen.Trip) {
+    val trip = lib.trips.firstOrNull { it.album == screen.album && it.first == screen.first }
+    if (trip == null) {
+        Page(vm, "여행 사진 찾기") { Empty("이 여행 사진은 모두 정리됐어요", it) }
+        return
+    }
+    var withKakao by remember { mutableStateOf(trip.suggested.isEmpty()) }
+    val ids = (if (withKakao) trip.ids + trip.received else trip.ids).toSet()
+    val items = lib.items.filter { it.id in ids }
+    // 사용자가 바꾼 것만 기억해서, 분석이 진행돼 목록이 늘어도 선택이 풀리지 않게 한다
+    var toggled by remember { mutableStateOf(emptySet<Long>()) }
+    var preview by remember { mutableStateOf<MediaItem?>(null) }
+    var askFolder by remember { mutableStateOf(false) }
+    val picked = items.map { it.id }.filterTo(HashSet()) { (it in trip.suggested) != (it in toggled) }
+    val chosen = items.filter { it.id in picked }
+    Page(
+        vm, trip.title(),
+        actions = {
+            TextButton({
+                val all = chosen.size == items.size
+                toggled = ids.filterTo(HashSet()) { (it in trip.suggested) == all }
+            }) { Text(if (chosen.size == items.size) "선택 해제" else "전체 선택") }
+        },
+        bottom = {
+            if (chosen.isNotEmpty()) ActionBar {
+                Button({
+                    if (trip.album != null) vm.moveToFolders(mapOf(trip.album to chosen)) else askFolder = true
+                }, Modifier.weight(1f)) {
+                    Text(if (trip.album != null) "${chosen.size}개를 이 앨범으로 되돌리기" else "${chosen.size}개로 앨범 만들기")
+                }
+            }
+        },
+    ) { modifier ->
+        ThumbGrid(
+            items, picked, modifier,
+            "${trip.period()}\n여행지에서 찍은 사진을 미리 골라 뒀어요. 여행 사진이 아니면 눌러서 빼고, 길게 누르면 크게 보여요.",
+            { lib.placeOf(it) ?: if (Folders.isKakao(it.path)) "카톡" else if (it.isVideo) "▶" else null },
+            { toggled = if (it.id in toggled) toggled - it.id else toggled + it.id },
+            { preview = it },
+        ) {
+            if (trip.received.isNotEmpty()) FilterChip(
+                withKakao, { withKakao = !withKakao }, { Text("이 기간에 받은 카톡 사진 ${trip.received.size}개도 보기") },
+            )
+        }
+    }
+    preview?.let { PreviewDialog(it) { preview = null } }
+    if (askFolder) FolderDialog(trip.title(), chosen.size, { askFolder = false }) {
+        askFolder = false
+        vm.moveToFolders(mapOf(Folders.path(it) to chosen))
+    }
 }
 
 // ---- 휴지통 ----

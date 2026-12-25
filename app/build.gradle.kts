@@ -12,8 +12,8 @@ android {
         applicationId = "com.sbj.photocleaner"
         minSdk = 30 // 시스템 휴지통(MediaStore.createTrashRequest)이 Android 11부터 지원됨
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
     }
     signingConfigs {
         // 어느 컴퓨터에서 빌드해도 기존 앱 위에 업데이트할 수 있도록 디버그 키를 고정한다.

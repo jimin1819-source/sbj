@@ -28,6 +28,8 @@ data class MediaItem(
     val isFavorite: Boolean,
     /** 갤러리가 촬영 시각을 모르면 false. 이때 takenAt은 파일 이름이나 수정 시각에서 추정한 값이다. */
     val hasTakenAt: Boolean = true,
+    /** 촬영일을 믿을 수 있는지. 수정 시각으로 대신했으면 false */
+    val dateKnown: Boolean = true,
 ) {
     val isScreenshot: Boolean
         get() = !isVideo && listOf(path, name).any {
@@ -94,6 +96,7 @@ class MediaRepository(private val context: Context) {
                     size = c.getLong(3),
                     takenAt = taken ?: PhotoDates.fromName(name) ?: (modified * 1000),
                     hasTakenAt = taken != null,
+                    dateKnown = taken != null || PhotoDates.fromName(name) != null,
                     modified = modified,
                     width = c.getInt(6),
                     height = c.getInt(7),
