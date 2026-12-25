@@ -40,6 +40,10 @@ class RegionsTest {
         assertFalse(ok("Pictures/정리/경기도/"))
         assertFalse(ok("Pictures/정리/제주 여행/"))
         assertFalse(ok("Pictures/정리/우리 가족/"))
-        assertFalse(ok("Android/media/com.app/"))
+        assertTrue(ok("DCIM/"))
+        assertTrue(ok("Pictures/"))
+        // 갤러리에서 직접 만든 앨범과 다른 앱의 앨범
+        for (album in listOf("DCIM/칭다오/", "Pictures/25년8월 보홀/", "DCIM/제주도23년/", "Pictures/KakaoTalk/", "Download/", "Android/media/com.app/"))
+            assertFalse(album, ok(album))
     }
 }

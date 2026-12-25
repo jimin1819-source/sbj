@@ -58,6 +58,9 @@ data class Library(
     val exact: List<List<MediaItem>> = emptyList(),
     val similar: List<List<MediaItem>> = emptyList(),
     val places: Map<String, String> = emptyMap(),
+    val oldPlaces: Set<String> = emptySet(),
+    /** 마지막 폴더 정리 기록: 사진 번호 → (원래 폴더, 옮긴 폴더) */
+    val moves: Map<Long, Pair<String, String>> = emptyMap(),
     /** 분석 중이면 (끝난 수, 전체 수) */
     val progress: Pair<Int, Int>? = null,
 ) {
@@ -103,8 +106,24 @@ data class Library(
         }.groupBy({ it.first }, { it.second }),
     )
 
+    /** 카메라 폴더 등에 남은 것 중 지역을 알 수 없는 사진과 동영상 */
+    fun leftoverPlan(): Map<String, List<MediaItem>> = plan(
+        items.filter { item ->
+            Folders.isGeneral(item.path) &&
+                (item.isVideo || analysis[item.id]?.let { it.locationChecked && it.cell == null } == true)
+        }.groupBy { item ->
+            if (item.isVideo) Folders.path("동영상")
+            else Folders.path("위치 없음 ${Instant.ofEpochMilli(item.takenAt).atZone(ZoneId.systemDefault()).year}")
+        },
+    )
+
+    /** 마지막 정리를 되돌릴 계획. 그 뒤에 다른 곳으로 옮긴 사진은 건드리지 않는다. */
+    val undoPlan: Map<String, List<MediaItem>> by lazy {
+        items.filter { moves[it.id]?.second == it.path }.groupBy { moves.getValue(it.id).first }
+    }
+
     private fun plan(groups: Map<String, List<MediaItem>>): Map<String, List<MediaItem>> {
-        val placeNames = (byPlace.keys + UNKNOWN_PLACE).mapTo(HashSet(), Folders::clean)
+        val placeNames = (byPlace.keys + oldPlaces + UNKNOWN_PLACE).mapTo(HashSet(), Folders::clean)
         return groups.mapValues { (path, list) ->
             list.filter { !it.isScreenshot && Folders.canAutoMove(it.path, path, placeNames) }
         }.filterValues { it.isNotEmpty() }
@@ -127,17 +146,20 @@ object Folders {
     /** 갤러리는 맨 안쪽 폴더 이름만 보여 주므로 도 이름을 한 번 더 붙여 서로 구별되게 한다. */
     fun placeMonth(place: String, month: String): String = clean(place).let { "$ROOT/$it/$it $month/" }
 
+    /** 앨범으로 나누지 않은 사진이 쌓이는 기본 폴더 */
+    fun isGeneral(path: String): Boolean = path in setOf("DCIM/Camera/", "DCIM/", "Pictures/")
+
     fun shortName(path: String): String = path.removePrefix("$ROOT/").trimEnd('/')
 
     private val month = Regex("""\d{4}-\d{2}""")
 
     /**
-     * 자동으로 만든 월별·장소별 폴더의 사진은 다른 기준으로 다시 정리할 수 있다.
-     * 사용자가 직접 이름 붙인 폴더와 다른 앱이 관리하는 폴더는 건드리지 않는다.
+     * 카메라 기본 폴더와 이 앱이 자동으로 만든 폴더의 사진만 옮긴다.
+     * 갤러리에서 직접 만든 앨범(DCIM/칭다오 등)과 다른 앱의 폴더는 절대 건드리지 않는다.
      */
     fun canAutoMove(path: String, target: String, placeNames: Set<String>): Boolean {
-        if (path == target || path.startsWith("Android/")) return false
-        if (!path.startsWith("$ROOT/")) return true
+        if (path == target) return false
+        if (!path.startsWith("$ROOT/")) return isGeneral(path)
         val parts = shortName(path).split("/")
         val folder = parts[0]
         // 폴더 안의 폴더는 "경기도/경기도 2026-05"처럼 자동으로 만든 모양일 때만 자동 폴더로 본다
@@ -189,7 +211,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
             val saved = store.loadDecisions(byId)
             ensureActive()
             decisions.value = saved
-            library.update { it.copy(places = store.loadPlaces()) }
+            library.update { it.copy(places = store.loadPlaces(), oldPlaces = store.loadOldPlaces(), moves = store.loadMoves()) }
             publish(items, results, null)
 
             val canLocate = getApplication<Application>()
@@ -333,10 +355,11 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
         data object Restore : Kind
         data object Delete : Kind
         /** 사진 번호 → 옮길 폴더. 없는 폴더는 시스템이 만든다. */
-        data class Move(val folders: Map<Long, String>) : Kind
+        data class Move(val folders: Map<Long, String>, val undo: Boolean) : Kind
     }
 
     private class Work(val kind: Kind, val chunks: List<List<MediaItem>>) {
+        val batch = System.currentTimeMillis()
         var index = 0
         var succeeded = 0
         var failed = 0
@@ -347,7 +370,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
     fun moveToTrash(items: List<MediaItem>) = start(Kind.Trash, items)
     fun restore(items: List<MediaItem>) = start(Kind.Restore, items)
     fun deleteForever(items: List<MediaItem>) = start(Kind.Delete, items)
-    fun moveToFolders(plan: Map<String, List<MediaItem>>) {
+    fun moveToFolders(plan: Map<String, List<MediaItem>>, undo: Boolean = false) {
         val folders = HashMap<Long, String>()
         val todo = ArrayList<MediaItem>()
         for ((path, items) in plan) {
@@ -356,7 +379,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
                 todo += item
             }
         }
-        if (todo.isEmpty()) messageChannel.trySend("이미 모두 정리되어 있어요") else start(Kind.Move(folders), todo)
+        if (todo.isEmpty()) messageChannel.trySend("이미 모두 정리되어 있어요") else start(Kind.Move(folders, undo), todo)
     }
 
     private fun start(kind: Kind, items: List<MediaItem>) {
@@ -390,7 +413,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
         val chunk = w.chunks[w.index]
         viewModelScope.launch {
             if (w.kind is Kind.Move) {
-                val ok = withContext(Dispatchers.IO) { chunk.count { move(it, w.kind.folders.getValue(it.id)) } }
+                val ok = withContext(Dispatchers.IO) { chunk.count { move(it, w.kind.folders.getValue(it.id), w.kind.undo, w.batch) } }
                 w.succeeded += ok
                 w.failed += chunk.size - ok
             } else {
@@ -406,9 +429,11 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun move(item: MediaItem, folder: String): Boolean = try {
+    private fun move(item: MediaItem, folder: String, undo: Boolean, batch: Long): Boolean = try {
         val values = ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, folder) }
-        getApplication<Application>().contentResolver.update(item.uri, values, null, null) > 0
+        val ok = getApplication<Application>().contentResolver.update(item.uri, values, null, null) > 0
+        if (ok) if (undo) store.clearMove(item.id) else store.saveMove(item.id, item.path, folder, batch)
+        ok
     } catch (e: Exception) {
         false
     }
@@ -422,7 +447,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
                     Kind.Trash -> "${n}개를 휴지통으로 옮겼어요. 30일 안에 되돌릴 수 있어요"
                     Kind.Restore -> "${n}개를 되돌렸어요"
                     Kind.Delete -> "${n}개를 완전히 삭제했어요"
-                    is Kind.Move -> "${n}개를 폴더로 옮겼어요"
+                    is Kind.Move -> if (w.kind.undo) "${n}개를 원래 폴더로 되돌렸어요" else "${n}개를 폴더로 옮겼어요"
                 },
             )
         }

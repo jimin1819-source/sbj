@@ -174,7 +174,7 @@ class MediaRepository(private val context: Context) {
         val (y, x) = cell.split(",").map { (it.toInt() + 0.5) * Analysis.CELL }
         Geocoder(context, Locale.KOREAN).getFromLocation(y, x, 1)?.firstOrNull()?.let { a ->
             if (a.countryCode == "KR") Regions.korean(a.adminArea, a.getAddressLine(0))
-            else listOfNotNull(a.countryName, a.locality ?: a.adminArea).distinct().joinToString(" ").ifBlank { null }
+            else a.countryName?.ifBlank { null } // 해외는 나라별로 묶는다
         }
     } catch (e: Exception) {
         null

@@ -91,7 +91,7 @@ fun AppContent(vm: PhotoViewModel) {
         Screen.Places -> AlbumList(
             vm, "장소별 분류", "장소별",
             lib.byPlace.map { (name, items) -> AlbumEntry(name, items, Scope.Place(name)) },
-            listOf("장소만" to lib.placePlan(), "장소 + 월" to lib.placeMonthPlan()),
+            listOf("장소만" to lib.placePlan(), "장소 + 월" to lib.placeMonthPlan(), "남은 사진" to lib.leftoverPlan()),
             "위치 정보가 있는 사진이 없어요. 카메라 설정에서 위치 태그를 켜고, 이 앱에 사진 위치 권한을 허용했는지 확인해 주세요.",
         )
         is Screen.Album -> {
@@ -214,6 +214,10 @@ fun HomeScreen(vm: PhotoViewModel, lib: Library) {
                 HomeCard("장소별", "위치 정보가 있는 사진 ${lib.byPlace.values.sumOf { it.size }}개") { vm.open(Screen.Places) }
             }
             item { Section("되돌리기") }
+            val undoCount = lib.undoPlan.values.sumOf { it.size }
+            if (undoCount > 0) item {
+                HomeCard("마지막 폴더 정리 되돌리기", "${undoCount}개를 원래 폴더로") { vm.moveToFolders(lib.undoPlan, undo = true) }
+            }
             item { HomeCard("휴지통", "지운 사진을 복원하거나 완전히 삭제") { vm.open(Screen.Trash) } }
         }
     }
@@ -528,7 +532,7 @@ private const val LARGE_DEFAULT = 50 * MB
 
 @Composable
 private fun <T> Chips(options: List<Pair<String, T>>, selected: T, onSelect: (T) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         options.forEach { (text, value) -> FilterChip(value == selected, { onSelect(value) }, { Text(text) }) }
     }
 }
@@ -611,7 +615,7 @@ private fun AlbumList(
                     Text("${Folders.ROOT} 안의 폴더 ${plan.size}개로 ${total}개를 옮겨요. 없는 폴더는 새로 만들어요.")
                     Text("예: " + plan.keys.take(3).joinToString(", ", transform = Folders::shortName))
                 }
-                Text("스크린샷과 직접 이름 붙인 폴더는 그대로 둬요. 월별·장소별로 정리했던 사진은 새 폴더로 다시 옮겨요.")
+                Text("카메라 앨범과 이 앱이 자동으로 만든 폴더의 사진만 옮겨요. 직접 만든 앨범, 카톡 같은 다른 앱의 앨범, 스크린샷은 그대로 둬요.")
                 Text(MOVE_NOTE, style = MaterialTheme.typography.bodySmall)
             }
         },
