@@ -88,17 +88,25 @@ data class Library(
         is Scope.Place -> byPlace[scope.name].orEmpty()
     }
 
-    /** 자동 정리 계획: 폴더 이름 → 옮길 사진 */
+    /** 자동 정리 계획: 폴더 경로 → 옮길 사진 */
     fun monthPlan(): Map<String, List<MediaItem>> =
-        plan(months.mapKeys { it.key.toString() })
+        plan(months.mapKeys { Folders.path(it.key.toString()) })
 
     fun placePlan(): Map<String, List<MediaItem>> =
-        plan(byPlace - UNKNOWN_PLACE)
+        plan((byPlace - UNKNOWN_PLACE).mapKeys { Folders.path(it.key) })
+
+    fun placeMonthPlan(): Map<String, List<MediaItem>> = plan(
+        months.toSortedMap(reverseOrder()).flatMap { (month, list) ->
+            list.mapNotNull { item ->
+                placeOf(item)?.takeIf { it != UNKNOWN_PLACE }?.let { Folders.placeMonth(it, month.toString()) to item }
+            }
+        }.groupBy({ it.first }, { it.second }),
+    )
 
     private fun plan(groups: Map<String, List<MediaItem>>): Map<String, List<MediaItem>> {
         val placeNames = (byPlace.keys + UNKNOWN_PLACE).mapTo(HashSet(), Folders::clean)
-        return groups.mapValues { (name, list) ->
-            list.filter { !it.isScreenshot && Folders.canAutoMove(it.path, Folders.path(name), placeNames) }
+        return groups.mapValues { (path, list) ->
+            list.filter { !it.isScreenshot && Folders.canAutoMove(it.path, path, placeNames) }
         }.filterValues { it.isNotEmpty() }
     }
 
@@ -116,6 +124,11 @@ object Folders {
 
     fun path(name: String): String = "$ROOT/${clean(name).ifEmpty { "기타" }}/"
 
+    /** 갤러리는 맨 안쪽 폴더 이름만 보여 주므로 도 이름을 한 번 더 붙여 서로 구별되게 한다. */
+    fun placeMonth(place: String, month: String): String = clean(place).let { "$ROOT/$it/$it $month/" }
+
+    fun shortName(path: String): String = path.removePrefix("$ROOT/").trimEnd('/')
+
     private val month = Regex("""\d{4}-\d{2}""")
 
     /**
@@ -125,7 +138,11 @@ object Folders {
     fun canAutoMove(path: String, target: String, placeNames: Set<String>): Boolean {
         if (path == target || path.startsWith("Android/")) return false
         if (!path.startsWith("$ROOT/")) return true
-        val folder = path.removePrefix("$ROOT/").trimEnd('/')
+        val parts = shortName(path).split("/")
+        val folder = parts[0]
+        // 폴더 안의 폴더는 "경기도/경기도 2026-05"처럼 자동으로 만든 모양일 때만 자동 폴더로 본다
+        val nested = parts.size == 2 && parts[1].startsWith("$folder ") && month.matches(parts[1].removePrefix("$folder "))
+        if (parts.size > 1 && !nested) return false
         // 이전 버전이 만든 "경기도 수원시" 같은 폴더도 자동 폴더로 본다
         val oldPlace = folder.split(" ").let { it.size == 2 && Regions.province(it[0]) != null && it[1].last() in "시군구" }
         return month.matches(folder) || folder in placeNames || oldPlace
@@ -333,8 +350,7 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
     fun moveToFolders(plan: Map<String, List<MediaItem>>) {
         val folders = HashMap<Long, String>()
         val todo = ArrayList<MediaItem>()
-        for ((name, items) in plan) {
-            val path = Folders.path(name)
+        for ((path, items) in plan) {
             for (item in items) if (item.path != path) {
                 folders[item.id] = path
                 todo += item

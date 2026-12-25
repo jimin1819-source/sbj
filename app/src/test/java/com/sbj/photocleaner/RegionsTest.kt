@@ -20,6 +20,13 @@ class RegionsTest {
         assertEquals("광주", Regions.korean(null, "대한민국 광주광역시 서구"))
     }
 
+    @Test fun `도 폴더 안에 도 이름을 붙인 월 폴더를 만든다`() {
+        val path = Folders.placeMonth("경기도", "2026-05")
+        assertEquals("Pictures/정리/경기도/경기도 2026-05/", path)
+        assertFalse(Folders.canAutoMove(path, path, setOf("경기도")))
+        assertTrue(Folders.canAutoMove("Pictures/정리/경기도/", path, setOf("경기도")))
+    }
+
     @Test fun `자동 폴더만 다시 정리한다`() {
         val places = setOf("경기도", "일본 오사카시")
         fun ok(folder: String) = Folders.canAutoMove(folder, Folders.path("경기도"), places)
@@ -27,6 +34,9 @@ class RegionsTest {
         assertTrue(ok("Pictures/정리/2026-05/"))
         assertTrue(ok("Pictures/정리/경기도 수원시/"))
         assertTrue(ok("Pictures/정리/일본 오사카시/"))
+        assertTrue(ok("Pictures/정리/경기도/경기도 2026-05/"))
+        assertFalse(ok("Pictures/정리/경기도/가족/"))
+        assertFalse(ok("Pictures/정리/우리 가족/우리 가족 2026-05/"))
         assertFalse(ok("Pictures/정리/경기도/"))
         assertFalse(ok("Pictures/정리/제주 여행/"))
         assertFalse(ok("Pictures/정리/우리 가족/"))

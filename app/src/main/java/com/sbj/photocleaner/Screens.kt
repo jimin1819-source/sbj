@@ -85,13 +85,13 @@ fun AppContent(vm: PhotoViewModel) {
         Screen.Months -> AlbumList(
             vm, "날짜별 분류", "월별",
             lib.months.map { (m, items) -> AlbumEntry(m.label(), items, Scope.Month(m)) },
-            lib.monthPlan(),
+            listOf("월별" to lib.monthPlan()),
             "사진이 없어요",
         )
         Screen.Places -> AlbumList(
             vm, "장소별 분류", "장소별",
             lib.byPlace.map { (name, items) -> AlbumEntry(name, items, Scope.Place(name)) },
-            lib.placePlan(),
+            listOf("장소 + 월" to lib.placeMonthPlan(), "장소만" to lib.placePlan()),
             "위치 정보가 있는 사진이 없어요. 카메라 설정에서 위치 태그를 켜고, 이 앱에 사진 위치 권한을 허용했는지 확인해 주세요.",
         )
         is Screen.Album -> {
@@ -442,7 +442,7 @@ private fun GridScreen(
     preview?.let { PreviewDialog(it) { preview = null } }
     if (askFolder) FolderDialog(folderName, chosen.size, { askFolder = false }) {
         askFolder = false
-        vm.moveToFolders(mapOf(it to chosen))
+        vm.moveToFolders(mapOf(Folders.path(it) to chosen))
     }
 }
 
@@ -560,14 +560,17 @@ private fun AlbumList(
     title: String,
     kind: String,
     entries: List<AlbumEntry>,
-    plan: Map<String, List<MediaItem>>,
+    plans: List<Pair<String, Map<String, List<MediaItem>>>>,
     emptyText: String,
 ) {
     var confirm by remember { mutableStateOf(false) }
+    var choice by remember { mutableStateOf(0) }
+    val plan = plans[choice].second
     val total = plan.values.sumOf { it.size }
+    val available = plans.any { it.second.isNotEmpty() }
     Page(vm, title, bottom = {
-        if (total > 0) ActionBar {
-            Button({ confirm = true }, Modifier.weight(1f)) { Text("$kind 폴더로 자동 정리 (${total}개)") }
+        if (available) ActionBar {
+            Button({ confirm = true }, Modifier.weight(1f)) { Text("$kind 폴더로 자동 정리") }
         }
     }) { modifier ->
         if (entries.isEmpty()) {
@@ -596,14 +599,18 @@ private fun AlbumList(
             TextButton({
                 confirm = false
                 vm.moveToFolders(plan)
-            }) { Text("정리 시작") }
+            }, enabled = total > 0) { Text("정리 시작") }
         },
         dismissButton = { TextButton({ confirm = false }) { Text("취소") } },
         title = { Text("$kind 폴더로 자동 정리") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("${Folders.ROOT} 안에 폴더 ${plan.size}개를 만들고 ${total}개를 옮겨요.")
-                Text("예: " + plan.keys.take(3).joinToString(", ") { Folders.clean(it) })
+                if (plans.size > 1) Chips(plans.mapIndexed { i, p -> p.first to i }, choice) { choice = it }
+                if (total == 0) Text("이미 이렇게 정리되어 있어요.")
+                else {
+                    Text("${Folders.ROOT} 안의 폴더 ${plan.size}개로 ${total}개를 옮겨요. 없는 폴더는 새로 만들어요.")
+                    Text("예: " + plan.keys.take(3).joinToString(", ", transform = Folders::shortName))
+                }
                 Text("스크린샷과 직접 이름 붙인 폴더는 그대로 둬요. 월별·장소별로 정리했던 사진은 새 폴더로 다시 옮겨요.")
                 Text(MOVE_NOTE, style = MaterialTheme.typography.bodySmall)
             }

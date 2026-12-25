@@ -157,7 +157,7 @@ class AppFlowTest {
         assertEquals(setOf(1L, 2L), lib.byPlace.values.flatten().map { it.id }.toSet())
         // 스크린샷(6)과 이미 정리한 사진(7)은 자동 정리에서 빠진다
         assertEquals(
-            mapOf("2026-05" to setOf(1L, 3L, 4L, 5L), "2026-06" to setOf(2L)),
+            mapOf(Folders.path("2026-05") to setOf(1L, 3L, 4L, 5L), Folders.path("2026-06") to setOf(2L)),
             lib.monthPlan().mapValues { (_, v) -> v.map { it.id }.toSet() },
         )
     }
@@ -201,7 +201,7 @@ class AppFlowTest {
         vm.back(); vm.open(Screen.Trash); shot("trash")
         vm.back(); vm.open(Screen.Months); shot("months")
         compose.onNodeWithText("자동 정리", substring = true).performClick()
-        compose.onNodeWithText("폴더 2개를 만들고 5개를 옮겨요", substring = true).assertExists()
+        compose.onNodeWithText("폴더 2개로 5개를 옮겨요", substring = true).assertExists()
     }
 
     @Test fun `승인하면 월별 폴더로 옮긴다`() {
