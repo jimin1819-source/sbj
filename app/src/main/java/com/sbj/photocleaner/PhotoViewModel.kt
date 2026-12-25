@@ -37,6 +37,7 @@ sealed interface Screen {
     data object Screenshots : Screen
     data object Blurry : Screen
     data object Large : Screen
+    data object Videos : Screen
     data object Months : Screen
     data object Places : Screen
     data class Album(val scope: Scope) : Screen
@@ -69,6 +70,7 @@ data class Library(
             .toList().sortedByDescending { it.second.size }.toMap()
     }
     val screenshots by lazy { items.filter { it.isScreenshot } }
+    val videos by lazy { items.filter { it.isVideo }.sortedByDescending { it.size } }
 
     private fun placeOf(item: MediaItem): String? =
         analysis[item.id]?.cell?.let { places[it] ?: UNKNOWN_PLACE }
@@ -88,12 +90,17 @@ data class Library(
 
     /** 자동 정리 계획: 폴더 이름 → 옮길 사진 */
     fun monthPlan(): Map<String, List<MediaItem>> =
-        months.mapKeys { it.key.toString() }.mapValues { (_, v) -> v.filter(Folders::canAutoMove) }
-            .filterValues { it.isNotEmpty() }
+        plan(months.mapKeys { it.key.toString() })
 
     fun placePlan(): Map<String, List<MediaItem>> =
-        (byPlace - UNKNOWN_PLACE).mapValues { (_, v) -> v.filter(Folders::canAutoMove) }
-            .filterValues { it.isNotEmpty() }
+        plan(byPlace - UNKNOWN_PLACE)
+
+    private fun plan(groups: Map<String, List<MediaItem>>): Map<String, List<MediaItem>> {
+        val placeNames = (byPlace.keys + UNKNOWN_PLACE).mapTo(HashSet(), Folders::clean)
+        return groups.mapValues { (name, list) ->
+            list.filter { !it.isScreenshot && Folders.canAutoMove(it.path, Folders.path(name), placeNames) }
+        }.filterValues { it.isNotEmpty() }
+    }
 
     companion object {
         const val UNKNOWN_PLACE = "이름을 찾지 못한 장소"
@@ -109,9 +116,20 @@ object Folders {
 
     fun path(name: String): String = "$ROOT/${clean(name).ifEmpty { "기타" }}/"
 
-    /** 이미 정리한 것, 따로 모여 있는 스크린샷, 다른 앱이 관리하는 폴더는 자동 정리에서 건드리지 않는다. */
-    fun canAutoMove(item: MediaItem): Boolean =
-        !item.path.startsWith("$ROOT/") && !item.isScreenshot && !item.path.startsWith("Android/")
+    private val month = Regex("""\d{4}-\d{2}""")
+
+    /**
+     * 자동으로 만든 월별·장소별 폴더의 사진은 다른 기준으로 다시 정리할 수 있다.
+     * 사용자가 직접 이름 붙인 폴더와 다른 앱이 관리하는 폴더는 건드리지 않는다.
+     */
+    fun canAutoMove(path: String, target: String, placeNames: Set<String>): Boolean {
+        if (path == target || path.startsWith("Android/")) return false
+        if (!path.startsWith("$ROOT/")) return true
+        val folder = path.removePrefix("$ROOT/").trimEnd('/')
+        // 이전 버전이 만든 "경기도 수원시" 같은 폴더도 자동 폴더로 본다
+        val oldPlace = folder.split(" ").let { it.size == 2 && Regions.province(it[0]) != null && it[1].last() in "시군구" }
+        return month.matches(folder) || folder in placeNames || oldPlace
+    }
 }
 
 class PhotoViewModel(app: Application) : AndroidViewModel(app) {

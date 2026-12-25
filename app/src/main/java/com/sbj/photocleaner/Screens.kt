@@ -78,6 +78,10 @@ fun AppContent(vm: PhotoViewModel) {
         Screen.Screenshots -> GridScreen(vm, "스크린샷", "오래된 캡처 화면을 골라 지워 보세요.", lib.screenshots, folderName = "스크린샷")
         Screen.Blurry -> BlurryScreen(vm, lib)
         Screen.Large -> LargeScreen(vm, lib)
+        Screen.Videos -> GridScreen(
+            vm, "동영상", "용량이 큰 순서예요. 길게 누르면 크게 보고 재생할 수 있어요.",
+            lib.videos, folderName = "동영상", showSize = true,
+        )
         Screen.Months -> AlbumList(
             vm, "날짜별 분류", "월별",
             lib.months.map { (m, items) -> AlbumEntry(m.label(), items, Scope.Month(m)) },
@@ -200,6 +204,9 @@ fun HomeScreen(vm: PhotoViewModel, lib: Library) {
             item {
                 val large = lib.large(LARGE_DEFAULT)
                 HomeCard("큰 파일", "${large.size}개 · ${sizeText(large.bytes())}") { vm.open(Screen.Large) }
+            }
+            item {
+                HomeCard("동영상", "${lib.videos.size}개 · ${sizeText(lib.videos.bytes())}") { vm.open(Screen.Videos) }
             }
             item { Section("폴더로 정리") }
             item { HomeCard("날짜별", "${lib.months.size}개월") { vm.open(Screen.Months) } }
@@ -597,7 +604,7 @@ private fun AlbumList(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("${Folders.ROOT} 안에 폴더 ${plan.size}개를 만들고 ${total}개를 옮겨요.")
                 Text("예: " + plan.keys.take(3).joinToString(", ") { Folders.clean(it) })
-                Text("스크린샷과 이미 정리한 사진은 그대로 둬요.")
+                Text("스크린샷과 직접 이름 붙인 폴더는 그대로 둬요. 월별·장소별로 정리했던 사진은 새 폴더로 다시 옮겨요.")
                 Text(MOVE_NOTE, style = MaterialTheme.typography.bodySmall)
             }
         },

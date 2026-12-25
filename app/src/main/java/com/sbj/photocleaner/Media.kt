@@ -173,9 +173,8 @@ class MediaRepository(private val context: Context) {
     fun placeName(cell: String): String? = try {
         val (y, x) = cell.split(",").map { (it.toInt() + 0.5) * Analysis.CELL }
         Geocoder(context, Locale.KOREAN).getFromLocation(y, x, 1)?.firstOrNull()?.let { a ->
-            val parts = if (a.countryCode == "KR") listOf(a.adminArea, a.locality ?: a.subLocality)
-            else listOf(a.countryName, a.locality ?: a.adminArea)
-            parts.filterNotNull().distinct().joinToString(" ").ifBlank { null }
+            if (a.countryCode == "KR") Regions.korean(a.adminArea, a.getAddressLine(0))
+            else listOfNotNull(a.countryName, a.locality ?: a.adminArea).distinct().joinToString(" ").ifBlank { null }
         }
     } catch (e: Exception) {
         null

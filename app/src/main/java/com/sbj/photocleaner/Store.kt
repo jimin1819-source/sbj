@@ -6,7 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
 /** 분석 결과와 정리 기록을 폰 안에만 저장한다. 다음 실행 때 새 사진만 분석하면 된다. */
-class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 2) {
+class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE analysis(id INTEGER PRIMARY KEY, modified INTEGER, size INTEGER, hash INTEGER, " +
@@ -17,8 +17,11 @@ class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 2) 
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("ALTER TABLE analysis ADD COLUMN exif INTEGER")
-        db.execSQL("UPDATE analysis SET done = 0") // 촬영 시각을 다시 읽는다
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE analysis ADD COLUMN exif INTEGER")
+            db.execSQL("UPDATE analysis SET done = 0") // 촬영 시각을 다시 읽는다
+        }
+        if (oldVersion < 3) db.execSQL("DELETE FROM place") // 시·군 이름을 도 이름으로 다시 찾는다
     }
 
     // 갤러리 DB가 새로 만들어지면 같은 번호가 다른 사진을 가리킬 수 있어 크기와 수정 시각도 확인한다
