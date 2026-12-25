@@ -1,0 +1,99 @@
+package com.sbj.photocleaner
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+/** 분석 결과와 정리 기록을 폰 안에만 저장한다. 다음 실행 때 새 사진만 분석하면 된다. */
+class Store(context: Context) : SQLiteOpenHelper(context, "photos.db", null, 1) {
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE analysis(id INTEGER PRIMARY KEY, modified INTEGER, size INTEGER, hash INTEGER, " +
+                "sharp REAL, loc INTEGER, lat REAL, lon REAL, sha TEXT, done INTEGER)",
+        )
+        db.execSQL("CREATE TABLE decision(id INTEGER PRIMARY KEY, modified INTEGER, size INTEGER, trash INTEGER)")
+        db.execSQL("CREATE TABLE place(cell TEXT PRIMARY KEY, name TEXT)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    // 갤러리 DB가 새로 만들어지면 같은 번호가 다른 사진을 가리킬 수 있어 크기와 수정 시각도 확인한다
+    private fun MediaItem?.matches(modified: Long, size: Long) =
+        this != null && this.modified == modified && this.size == size
+
+    fun loadAnalysis(items: Map<Long, MediaItem>): Map<Long, Analysis> {
+        val out = HashMap<Long, Analysis>()
+        readableDatabase.rawQuery(
+            "SELECT id, modified, size, hash, sharp, loc, lat, lon, sha, done FROM analysis", null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                if (!items[c.getLong(0)].matches(c.getLong(1), c.getLong(2))) continue
+                out[c.getLong(0)] = Analysis(
+                    hash = c.getLong(3),
+                    sharpness = c.getDouble(4),
+                    locationChecked = c.getInt(5) == 1,
+                    lat = if (c.isNull(6)) null else c.getDouble(6),
+                    lon = if (c.isNull(7)) null else c.getDouble(7),
+                    sha = c.getString(8),
+                    imageDone = c.getInt(9) == 1,
+                )
+            }
+        }
+        return out
+    }
+
+    fun saveAnalysis(item: MediaItem, a: Analysis) {
+        writableDatabase.replace("analysis", null, ContentValues().apply {
+            put("id", item.id)
+            put("modified", item.modified)
+            put("size", item.size)
+            put("hash", a.hash)
+            put("sharp", a.sharpness)
+            put("loc", if (a.locationChecked) 1 else 0)
+            put("lat", a.lat)
+            put("lon", a.lon)
+            put("sha", a.sha)
+            put("done", if (a.imageDone) 1 else 0)
+        })
+    }
+
+    /** 사진 번호 → 버리기(true) 또는 보관(false) */
+    fun loadDecisions(items: Map<Long, MediaItem>): Map<Long, Boolean> {
+        val out = HashMap<Long, Boolean>()
+        readableDatabase.rawQuery("SELECT id, modified, size, trash FROM decision", null).use { c ->
+            while (c.moveToNext()) {
+                if (items[c.getLong(0)].matches(c.getLong(1), c.getLong(2))) out[c.getLong(0)] = c.getInt(3) == 1
+            }
+        }
+        return out
+    }
+
+    fun saveDecision(item: MediaItem, trash: Boolean?) {
+        if (trash == null) {
+            writableDatabase.delete("decision", "id=?", arrayOf(item.id.toString()))
+            return
+        }
+        writableDatabase.replace("decision", null, ContentValues().apply {
+            put("id", item.id)
+            put("modified", item.modified)
+            put("size", item.size)
+            put("trash", if (trash) 1 else 0)
+        })
+    }
+
+    fun loadPlaces(): Map<String, String> {
+        val out = HashMap<String, String>()
+        readableDatabase.rawQuery("SELECT cell, name FROM place", null).use { c ->
+            while (c.moveToNext()) out[c.getString(0)] = c.getString(1)
+        }
+        return out
+    }
+
+    fun savePlace(cell: String, name: String) {
+        writableDatabase.replace("place", null, ContentValues().apply {
+            put("cell", cell)
+            put("name", name)
+        })
+    }
+}

@@ -1,0 +1,403 @@
+package com.sbj.photocleaner
+
+import android.Manifest
+import android.app.Application
+import android.content.ContentValues
+import android.content.IntentSender
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.MediaStore
+import androidx.compose.runtime.mutableStateListOf
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.time.Instant
+import java.time.YearMonth
+import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed interface Screen {
+    data object Home : Screen
+    data class Swipe(val scope: Scope) : Screen
+    data object PendingTrash : Screen
+    data object Exact : Screen
+    data object Similar : Screen
+    data object Screenshots : Screen
+    data object Blurry : Screen
+    data object Large : Screen
+    data object Months : Screen
+    data object Places : Screen
+    data class Album(val scope: Scope) : Screen
+    data object Trash : Screen
+}
+
+sealed interface Scope {
+    data object All : Scope
+    data class Month(val month: YearMonth) : Scope
+    data class Place(val name: String) : Scope
+}
+
+data class Library(
+    val loaded: Boolean = false,
+    val items: List<MediaItem> = emptyList(),
+    val analysis: Map<Long, Analysis> = emptyMap(),
+    /** 묶음마다 첫 번째가 남길 사진으로 추천하는 것 */
+    val exact: List<List<MediaItem>> = emptyList(),
+    val similar: List<List<MediaItem>> = emptyList(),
+    val places: Map<String, String> = emptyMap(),
+    /** 분석 중이면 (끝난 수, 전체 수) */
+    val progress: Pair<Int, Int>? = null,
+) {
+    val months: Map<YearMonth, List<MediaItem>> by lazy {
+        items.groupBy { YearMonth.from(Instant.ofEpochMilli(it.takenAt).atZone(ZoneId.systemDefault())) }
+    }
+    val byPlace: Map<String, List<MediaItem>> by lazy {
+        items.mapNotNull { item -> placeOf(item)?.let { it to item } }
+            .groupBy({ it.first }, { it.second })
+            .toList().sortedByDescending { it.second.size }.toMap()
+    }
+    val screenshots by lazy { items.filter { it.isScreenshot } }
+
+    private fun placeOf(item: MediaItem): String? =
+        analysis[item.id]?.cell?.let { places[it] ?: UNKNOWN_PLACE }
+
+    fun blurry(threshold: Double): List<MediaItem> = items
+        .filter { !it.isVideo && !it.isScreenshot }
+        .mapNotNull { item -> analysis[item.id]?.sharpness?.takeIf { it in 0.0..threshold }?.let { item to it } }
+        .sortedBy { it.second }.map { it.first }
+
+    fun large(minBytes: Long): List<MediaItem> = items.filter { it.size >= minBytes }.sortedByDescending { it.size }
+
+    fun inScope(scope: Scope): List<MediaItem> = when (scope) {
+        Scope.All -> items
+        is Scope.Month -> months[scope.month].orEmpty()
+        is Scope.Place -> byPlace[scope.name].orEmpty()
+    }
+
+    /** 자동 정리 계획: 폴더 이름 → 옮길 사진 */
+    fun monthPlan(): Map<String, List<MediaItem>> =
+        months.mapKeys { it.key.toString() }.mapValues { (_, v) -> v.filter(Folders::canAutoMove) }
+            .filterValues { it.isNotEmpty() }
+
+    fun placePlan(): Map<String, List<MediaItem>> =
+        (byPlace - UNKNOWN_PLACE).mapValues { (_, v) -> v.filter(Folders::canAutoMove) }
+            .filterValues { it.isNotEmpty() }
+
+    companion object {
+        const val UNKNOWN_PLACE = "이름을 찾지 못한 장소"
+    }
+}
+
+object Folders {
+    const val ROOT = "Pictures/정리"
+
+    /** 폴더 이름에 쓸 수 없는 문자를 바꾼다. 점으로 시작하면 갤러리에서 숨겨지므로 앞의 점도 뗀다. */
+    fun clean(name: String): String =
+        name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').trim().take(60)
+
+    fun path(name: String): String = "$ROOT/${clean(name).ifEmpty { "기타" }}/"
+
+    /** 이미 정리한 것, 따로 모여 있는 스크린샷, 다른 앱이 관리하는 폴더는 자동 정리에서 건드리지 않는다. */
+    fun canAutoMove(item: MediaItem): Boolean =
+        !item.path.startsWith("$ROOT/") && !item.isScreenshot && !item.path.startsWith("Android/")
+}
+
+class PhotoViewModel(app: Application) : AndroidViewModel(app) {
+    private val repository = MediaRepository(app)
+    private val store = Store(app)
+
+    val library = MutableStateFlow(Library())
+    val decisions = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
+    val trash = MutableStateFlow<List<MediaItem>?>(null)
+    val screens = mutableStateListOf<Screen>(Screen.Home)
+    private val undoStack = MutableStateFlow<List<MediaItem>>(emptyList())
+    val undo get() = undoStack
+
+    private val intentChannel = Channel<IntentSender>(Channel.BUFFERED)
+    val systemRequests = intentChannel.receiveAsFlow()
+    private val messageChannel = Channel<String>(Channel.BUFFERED)
+    val messages = messageChannel.receiveAsFlow()
+
+    private var refreshJob: Job? = null
+    private var placeJob: Job? = null
+
+    fun open(screen: Screen) {
+        screens += screen
+        if (screen == Screen.Trash) loadTrash()
+        if (screen == Screen.Places) resolvePlaces()
+    }
+
+    fun back() {
+        if (screens.size > 1) screens.removeAt(screens.lastIndex)
+    }
+
+    // ---- 불러오기와 분석 ----
+
+    fun refresh() {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch(Dispatchers.Default) {
+            val items = repository.load()
+            val byId = items.associateBy { it.id }
+            val results = ConcurrentHashMap(store.loadAnalysis(byId))
+            val saved = store.loadDecisions(byId)
+            ensureActive()
+            decisions.value = saved
+            library.update { it.copy(places = store.loadPlaces()) }
+            publish(items, results, null)
+
+            val canLocate = getApplication<Application>()
+                .checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val todo = items.filter { item ->
+                val a = results[item.id]
+                !item.isVideo && (a == null || !a.imageDone || (canLocate && !a.locationChecked))
+            }
+            analyze(items, todo, results) { item ->
+                repository.analyzeImage(item, canLocate, results[item.id])
+            }
+            // 크기가 같은 파일끼리만 내용을 끝까지 비교한다
+            val sameSize = items.filter { it.size > 0 }.groupBy { it.size }.values
+                .filter { it.size > 1 }.flatten().filter { results[it.id]?.sha == null }
+            analyze(items, sameSize, results) { item ->
+                (results[item.id] ?: Analysis()).copy(sha = repository.sha256(item))
+            }
+            publish(items, results, null)
+        }
+    }
+
+    private suspend fun analyze(
+        items: List<MediaItem>,
+        todo: List<MediaItem>,
+        results: ConcurrentHashMap<Long, Analysis>,
+        work: (MediaItem) -> Analysis,
+    ) {
+        if (todo.isEmpty()) return
+        val next = AtomicInteger()
+        val done = AtomicInteger()
+        coroutineScope {
+            val reporter = launch {
+                while (isActive) {
+                    publish(items, results, done.get() to todo.size)
+                    delay(2000)
+                }
+            }
+            val workers = List(4) {
+                launch(Dispatchers.IO) {
+                    while (true) {
+                        ensureActive()
+                        val item = todo.getOrNull(next.getAndIncrement()) ?: break
+                        val result = work(item)
+                        results[item.id] = result
+                        store.saveAnalysis(item, result)
+                        done.incrementAndGet()
+                    }
+                }
+            }
+            workers.forEach { it.join() }
+            reporter.cancel()
+        }
+    }
+
+    private suspend fun publish(items: List<MediaItem>, results: Map<Long, Analysis>, progress: Pair<Int, Int>?) =
+        withContext(Dispatchers.Default) {
+            val analysis = HashMap(results)
+            val exact = exactGroups(items, analysis)
+            val similar = similarGroups(items, analysis, exact)
+            ensureActive()
+            library.update { it.copy(loaded = true, items = items, analysis = analysis, exact = exact, similar = similar, progress = progress) }
+        }
+
+    private fun exactGroups(items: List<MediaItem>, analysis: Map<Long, Analysis>): List<List<MediaItem>> = items
+        .filter { analysis[it.id]?.sha != null }
+        .groupBy { analysis.getValue(it.id).sha }.values
+        .filter { it.size > 1 }
+        .map { group ->
+            // 즐겨찾기, 카메라 폴더, 먼저 저장된 순으로 원본을 고른다
+            group.sortedWith(
+                compareByDescending<MediaItem> { it.isFavorite }
+                    .thenByDescending { it.path.startsWith("DCIM/Camera") }
+                    .thenBy { it.modified },
+            )
+        }
+
+    private fun similarGroups(
+        items: List<MediaItem>,
+        analysis: Map<Long, Analysis>,
+        exact: List<List<MediaItem>>,
+    ): List<List<MediaItem>> {
+        val copies = exact.flatMap { it.drop(1) }.mapTo(HashSet()) { it.id }
+        val byId = items.associateBy { it.id }
+        val shots = items.filter { !it.isVideo && !it.isScreenshot && it.id !in copies }
+            .mapNotNull { item -> analysis[item.id]?.let { ImageMath.Shot(item.id, item.takenAt, it.hash) } }
+        return ImageMath.groupSimilar(shots).map { ids ->
+            ids.map { byId.getValue(it) }.sortedWith(
+                compareByDescending<MediaItem> { it.isFavorite }
+                    .thenByDescending { analysis[it.id]?.sharpness ?: -1.0 }
+                    .thenByDescending { it.size },
+            )
+        }
+    }
+
+    private fun resolvePlaces() {
+        if (placeJob?.isActive == true) return
+        placeJob = viewModelScope.launch(Dispatchers.IO) {
+            val lib = library.value
+            val cells = lib.analysis.values.mapNotNull { it.cell }.groupingBy { it }.eachCount()
+                .filterKeys { it !in lib.places }.toList().sortedByDescending { it.second }
+            var failures = 0
+            for ((cell, _) in cells) {
+                ensureActive()
+                val name = repository.placeName(cell)
+                if (name == null) {
+                    if (++failures >= 5) break // 오프라인이면 계속 기다리지 않는다
+                    continue
+                }
+                failures = 0
+                store.savePlace(cell, name)
+                library.update { it.copy(places = it.places + (cell to name)) }
+            }
+        }
+    }
+
+    // ---- 넘기며 정리 ----
+
+    fun decide(item: MediaItem, toTrash: Boolean) {
+        decisions.update { it + (item.id to toTrash) }
+        undoStack.update { it + item }
+        viewModelScope.launch(Dispatchers.IO) { store.saveDecision(item, toTrash) }
+    }
+
+    fun undoLast() {
+        val item = undoStack.value.lastOrNull() ?: return
+        undoStack.update { it.dropLast(1) }
+        clearDecisions(listOf(item))
+    }
+
+    fun clearDecisions(items: List<MediaItem>) {
+        decisions.update { it - items.map { i -> i.id }.toSet() }
+        viewModelScope.launch(Dispatchers.IO) { items.forEach { store.saveDecision(it, null) } }
+    }
+
+    // ---- 시스템 확인 창이 필요한 작업 ----
+
+    private sealed interface Kind {
+        data object Trash : Kind
+        data object Restore : Kind
+        data object Delete : Kind
+        /** 사진 번호 → 옮길 폴더. 없는 폴더는 시스템이 만든다. */
+        data class Move(val folders: Map<Long, String>) : Kind
+    }
+
+    private class Work(val kind: Kind, val chunks: List<List<MediaItem>>) {
+        var index = 0
+        var succeeded = 0
+        var failed = 0
+    }
+
+    private var work: Work? = null
+
+    fun moveToTrash(items: List<MediaItem>) = start(Kind.Trash, items)
+    fun restore(items: List<MediaItem>) = start(Kind.Restore, items)
+    fun deleteForever(items: List<MediaItem>) = start(Kind.Delete, items)
+    fun moveToFolders(plan: Map<String, List<MediaItem>>) {
+        val folders = HashMap<Long, String>()
+        val todo = ArrayList<MediaItem>()
+        for ((name, items) in plan) {
+            val path = Folders.path(name)
+            for (item in items) if (item.path != path) {
+                folders[item.id] = path
+                todo += item
+            }
+        }
+        if (todo.isEmpty()) messageChannel.trySend("이미 모두 정리되어 있어요") else start(Kind.Move(folders), todo)
+    }
+
+    private fun start(kind: Kind, items: List<MediaItem>) {
+        if (items.isEmpty() || work != null) return
+        // 한 번에 너무 많이 보내면 시스템 한도를 넘으므로 나눠서 요청한다
+        work = Work(kind, items.chunked(500))
+        requestNext()
+    }
+
+    private fun requestNext() {
+        val w = work ?: return
+        val uris: List<Uri> = w.chunks[w.index].map { it.uri }
+        val resolver = getApplication<Application>().contentResolver
+        try {
+            val pending = when (w.kind) {
+                Kind.Trash -> MediaStore.createTrashRequest(resolver, uris, true)
+                Kind.Restore -> MediaStore.createTrashRequest(resolver, uris, false)
+                Kind.Delete -> MediaStore.createDeleteRequest(resolver, uris)
+                is Kind.Move -> MediaStore.createWriteRequest(resolver, uris)
+            }
+            intentChannel.trySend(pending.intentSender)
+        } catch (e: Exception) {
+            messageChannel.trySend("요청을 처리하지 못했어요. 다시 시도해 주세요")
+            finish(w)
+        }
+    }
+
+    fun onSystemResult(approved: Boolean) {
+        val w = work ?: return refresh()
+        if (!approved) return finish(w)
+        val chunk = w.chunks[w.index]
+        viewModelScope.launch {
+            if (w.kind is Kind.Move) {
+                val ok = withContext(Dispatchers.IO) { chunk.count { move(it, w.kind.folders.getValue(it.id)) } }
+                w.succeeded += ok
+                w.failed += chunk.size - ok
+            } else {
+                w.succeeded += chunk.size
+                if (w.kind == Kind.Trash) {
+                    val ids = chunk.mapTo(HashSet()) { it.id }
+                    clearDecisions(chunk)
+                    undoStack.update { list -> list.filter { it.id !in ids } }
+                }
+            }
+            w.index++
+            if (w.index < w.chunks.size) requestNext() else finish(w)
+        }
+    }
+
+    private fun move(item: MediaItem, folder: String): Boolean = try {
+        val values = ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, folder) }
+        getApplication<Application>().contentResolver.update(item.uri, values, null, null) > 0
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun finish(w: Work) {
+        work = null
+        if (w.succeeded > 0) {
+            val n = w.succeeded
+            messageChannel.trySend(
+                when (w.kind) {
+                    Kind.Trash -> "${n}개를 휴지통으로 옮겼어요. 30일 안에 되돌릴 수 있어요"
+                    Kind.Restore -> "${n}개를 되돌렸어요"
+                    Kind.Delete -> "${n}개를 완전히 삭제했어요"
+                    is Kind.Move -> "${n}개를 폴더로 옮겼어요"
+                },
+            )
+        }
+        if (w.failed > 0) messageChannel.trySend("${w.failed}개는 옮기지 못했어요")
+        refresh()
+        if (trash.value != null) loadTrash()
+    }
+
+    private fun loadTrash() {
+        viewModelScope.launch(Dispatchers.IO) { trash.value = repository.load(trashed = true) }
+    }
+
+    override fun onCleared() = store.close()
+}
